@@ -55,7 +55,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 
   <!-- CSS Global + Tailwind (sucre-fonts.css ya carga las fuentes) -->
   <link rel="stylesheet" href="/css/tw.css" />
-  <link rel="stylesheet" href="/css/style.css?v=3" />
+  <link rel="stylesheet" href="/css/style.css?v=4" />
   <link rel="preload" as="font" href="/fonts/AztecBeat.woff2" type="font/woff2" crossorigin>
   <link rel="preload" as="font" href="/fonts/Inter.woff2" type="font/woff2" crossorigin>
   <link rel="preload" href="/css/sucre-fonts.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
@@ -863,6 +863,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       document.getElementById('sum-rate').innerText   = rateLabel;
       document.getElementById('sum-nights').innerText = nights;
       document.getElementById('sum-total-num').innerText = fmtUSD(nights * pricePerNight);
+      checkAvailability();
     }
 
     // Enviar WhatsApp
@@ -877,6 +878,10 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
       if (!name || !checkIn || !checkOut) {
         alert('Por favor completa tu nombre y las fechas de estadía.');
+        return;
+      }
+      if (availState(selectedRoomId) === 'no') {
+        alert(availTxt().block);
         return;
       }
 
@@ -898,6 +903,90 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
                    `%0A%C2%A1Espero su confirmacion! Gracias.`;
 
       window.open(`https://wa.me/59164415223?text=${text}`, '_blank');
+    }
+
+    // ── Disponibilidad en vivo (app del Inn, vía Worker) ──
+    // El Worker dice cuántas quedan libres por TIPO para esas fechas; nunca qué habitación.
+    // Si no responde, la página sigue como antes (sin etiquetas, WhatsApp funciona igual).
+    const AVAIL_URL = 'https://sucre-inn-ical.megustaspanishschool-sucre.workers.dev/web/disponibilidad';
+    const AVAIL_TXT = {
+      es: { checking: 'Consultando disponibilidad…', ok: 'Disponible en tus fechas', no: 'No disponible en tus fechas',
+            beds: n => `Solo ${n === 1 ? 'queda 1 cama' : 'quedan ' + n + ' camas'} en tus fechas`,
+            block: 'Este tipo de habitación no está disponible en esas fechas. Elige otras fechas u otro tipo.' },
+      en: { checking: 'Checking availability…', ok: 'Available for your dates', no: 'Not available for your dates',
+            beds: n => `Only ${n} bed${n === 1 ? '' : 's'} left for your dates`,
+            block: 'This room type is not available for those dates. Please choose other dates or another type.' },
+      fr: { checking: 'Vérification des disponibilités…', ok: 'Disponible à vos dates', no: 'Non disponible à vos dates',
+            beds: n => `Plus que ${n} lit${n === 1 ? '' : 's'} à vos dates`,
+            block: "Ce type de chambre n'est pas disponible à ces dates. Choisissez d'autres dates ou un autre type." },
+    };
+    const availTxt = () => AVAIL_TXT[(document.documentElement.lang || 'en').slice(0, 2)] || AVAIL_TXT.en;
+    let availData = null, availKey = '', availTimer = null;
+    // Al cambiar de idioma, repintar las etiquetas en el idioma nuevo
+    new MutationObserver(() => paintAvailability(false)).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+
+    // Etiqueta en la tarjeta de cada tipo y en la opción del formulario
+    function availTags(id) {
+      const tags = [];
+      const cta = document.querySelector(`.room-card-cta[onclick*="'${id}'"]`);
+      const opt = document.querySelector(`.room-option-light[onclick*="'${id}'"]`);
+      [[cta && cta.closest('.room-card-body'), cta], [opt, null]].forEach(([box, before]) => {
+        if (!box) return;
+        let t = box.querySelector('.avail-tag');
+        if (!t) {
+          t = document.createElement('span');
+          t.className = 'avail-tag';
+          t.setAttribute('aria-live', 'polite');
+          before ? box.insertBefore(t, before) : box.appendChild(t);
+        }
+        tags.push(t);
+      });
+      return tags;
+    }
+
+    // Estado de un tipo: 'ok' | 'few' | 'no' | null (sin datos)
+    function availState(id) {
+      if (!availData || !availData.tipos[id]) return null;
+      const libres = availData.tipos[id].libres;
+      if (id === 'opt-dorm') {
+        const guests = Math.max(1, parseInt(document.getElementById('guests').value) || 1);
+        return libres === 0 ? 'no' : libres < guests ? 'few' : 'ok';
+      }
+      return libres > 0 ? 'ok' : 'no';
+    }
+
+    function paintAvailability(checking) {
+      const T = availTxt();
+      Object.keys(roomsData).forEach(id => {
+        const st = checking ? 'checking' : availState(id);
+        const libres = availData && availData.tipos[id] ? availData.tipos[id].libres : 0;
+        availTags(id).forEach(t => {
+          t.className = 'avail-tag' + (st ? ' avail-' + st : '');
+          t.textContent = !st ? '' : st === 'checking' ? T.checking : st === 'few' ? T.beds(libres) : T[st];
+        });
+        const opt = document.querySelector(`.room-option-light[onclick*="'${id}'"]`);
+        if (opt) opt.classList.toggle('unavail', st === 'no');
+      });
+    }
+
+    function checkAvailability() {
+      const ci = document.getElementById('check-in').value;
+      const co = document.getElementById('check-out').value;
+      const key = ci + '|' + co;
+      if (!ci || !co || co <= ci) { clearTimeout(availTimer); availData = null; availKey = ''; paintAvailability(false); return; }
+      if (key === availKey) { paintAvailability(false); return; }   // mismas fechas: solo repintar (cambió huéspedes)
+      clearTimeout(availTimer);
+      availTimer = setTimeout(async () => {
+        availKey = key; availData = null;
+        paintAvailability(true);
+        try {
+          const r = await fetch(`${AVAIL_URL}?entrada=${ci}&salida=${co}`);
+          const d = r.ok ? await r.json() : null;
+          if (availKey !== key) return;          // el usuario cambió las fechas mientras tanto
+          availData = d && d.tipos ? d : null;
+        } catch (e) { if (availKey === key) availData = null; }
+        paintAvailability(false);
+      }, 400);
     }
 
     // Inicializar fechas en ambos lados
